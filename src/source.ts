@@ -30,6 +30,8 @@ export interface Issue {
 
 const BOM = 0xfeff;
 const FRAME_WIDTH = 100;
+/** How many issues an error message draws. */
+export const SHOWN = 20;
 
 /** The text being parsed, with offset-to-line lookup and error drawing. */
 export class Source {
@@ -113,18 +115,23 @@ export function printable(text: string): string {
   return text.replace(/\t/g, "  ").replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "·");
 }
 
-/** Terminal columns used: wide scripts and emoji take two, combining marks none. */
+const GRAPHEMES = new Intl.Segmenter("en", { granularity: "grapheme" });
+const HALF_WIDTH = /[\uff61-\uffdc]/;
+const WIDE =
+  /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Bopomofo}\p{Emoji_Presentation}\ufe0f\u3000-\u303f\uff01-\uff60\uffe0-\uffe6]/u;
+
+/** Terminal columns used: wide scripts and emoji take two for each visible character. */
 function displayWidth(text: string): number {
   let width = 0;
-  for (const char of text) {
-    if (/\p{M}/u.test(char)) continue;
-    width += /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{Emoji_Presentation}\u3000-\u303f\uff01-\uff60]/u.test(char) ? 2 : 1;
-  }
+  for (const { segment } of GRAPHEMES.segment(text)) width += WIDE.test(segment) && !HALF_WIDTH.test(segment) ? 2 : 1;
   return width;
 }
 
-/** Quotes a piece of the input for use in a message, shortened if needed. */
+/** Shortens a piece of the input for use in a message. */
+export function shorten(text: string): string {
+  return text.length > 40 ? text.slice(0, splitsPair(text, 39) ? 38 : 39) + "…" : text;
+}
+
 export function quote(text: string): string {
-  const short = text.length > 40 ? text.slice(0, splitsPair(text, 39) ? 38 : 39) + "…" : text;
-  return `"${printable(short)}"`;
+  return `"${printable(shorten(text))}"`;
 }

@@ -1,4 +1,4 @@
-import { quote } from "./source.ts";
+import { quote, shorten } from "./source.ts";
 import type { Report, XmlAttribute, XmlElement, XmlText } from "./tree.ts";
 
 // Names and characters as XML 1.0 (fifth edition) defines them.
@@ -9,6 +9,7 @@ const NAME = new RegExp(`[${NAME_START}][${NAME_START}\\-.0-9\\u{B7}\\u{300}-\\u
 const ILLEGAL = /[^\t\n\r\u{20}-\u{D7FF}\u{E000}-\u{FFFD}\u{10000}-\u{10FFFF}]/u;
 const DECLARATION =
   /<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:"[A-Za-z][\w.-]*"|'[A-Za-z][\w.-]*'))?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:"(?:yes|no)"|'(?:yes|no)'))?[ \t\r\n]*\?>/y;
+const REFERENCE = /&(?:#([0-9]+)|#x([0-9a-fA-F]+)|([^\s&;<#][^\s&;<]*));/y;
 const ENTITIES: ReadonlyMap<string, string> = new Map([
   ["lt", "<"], ["gt", ">"], ["amp", "&"], ["quot", '"'], ["apos", "'"],
 ]);
@@ -83,7 +84,8 @@ export function readXml(report: Report, maxDepth: number): XmlElement {
     let from = 0;
     for (let amp = raw.indexOf("&"); amp >= 0; amp = raw.indexOf("&", from)) {
       out += clean(raw.slice(from, amp));
-      const match = /^&(?:#([0-9]+)|#x([0-9a-fA-F]+)|([^\s&;<#][^\s&;<]*));/.exec(raw.slice(amp, amp + 64));
+      REFERENCE.lastIndex = amp;
+      const match = REFERENCE.exec(raw);
       if (!match) report.fatal('"&" must be written as "&amp;"', start + amp);
       const [whole, decimal, hex, entity] = match;
       const span = [start + amp, start + amp + whole.length] as const;
@@ -113,7 +115,7 @@ export function readXml(report: Report, maxDepth: number): XmlElement {
       const key = name("an attribute name");
       const nameSpan = { start: nameStart, end: at };
       space();
-      if (text[at] !== "=") report.fatal(`attribute ${quote(key)} needs a value, such as ${key}="..."`, nameStart, nameSpan.end);
+      if (text[at] !== "=") report.fatal(`attribute ${quote(key)} needs a value, such as name="..."`, nameStart, nameSpan.end);
       at++;
       space();
       const mark = text[at];
@@ -146,7 +148,7 @@ export function readXml(report: Report, maxDepth: number): XmlElement {
       at++;
       return { kind: "element", name: tag, span, attributes: attrs, children, text: { kind: "text", value: "", span } };
     }
-    if (text[at] !== ">") report.fatal(`the <${tag}> tag is never closed`, open, span.end);
+    if (text[at] !== ">") report.fatal(`the <${shorten(tag)}> tag is never closed`, open, span.end);
     at++;
 
     const parts: string[] = [];
@@ -163,7 +165,7 @@ export function readXml(report: Report, maxDepth: number): XmlElement {
 
     for (;;) {
       const next = text.indexOf("<", at);
-      if (next < 0) report.fatal(`<${tag}> is never closed`, open, span.end);
+      if (next < 0) report.fatal(`<${shorten(tag)}> is never closed`, open, span.end);
       if (next > at) {
         const bad = text.slice(at, next).indexOf("]]>");
         if (bad >= 0) report.fatal('"]]>" is not allowed in text; write "]]&gt;"', at + bad, at + bad + 3);
@@ -177,10 +179,10 @@ export function readXml(report: Report, maxDepth: number): XmlElement {
         const closing = name("the name of the element being closed");
         if (closing !== tag) {
           const { line, column } = report.source.locate(open);
-          report.fatal(`</${closing}> does not match <${tag}>, opened at ${line}:${column}`, close, at);
+          report.fatal(`</${shorten(closing)}> does not match <${shorten(tag)}>, opened at ${line}:${column}`, close, at);
         }
         space();
-        if (text[at] !== ">") report.fatal(`expected ">" to finish </${tag}`, at);
+        if (text[at] !== ">") report.fatal(`expected ">" to finish </${shorten(tag)}`, at);
         at++;
         const textSpan = first < 0 ? span : { start: first, end: last };
         return { kind: "element", name: tag, span, attributes: attrs, children, text: { kind: "text", value: parts.join(""), span: textSpan } };

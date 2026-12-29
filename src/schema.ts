@@ -1,8 +1,8 @@
-import { quote, type Span } from "./source.ts";
+import { quote, shorten, SHOWN, type Span } from "./source.ts";
 import type { JsonNode, Node, Path, Report, XmlElement } from "./tree.ts";
 
 /** Returned by a decoder that has already reported why it failed. */
-const INVALID: unique symbol = Symbol("invalid");
+export const INVALID: unique symbol = Symbol("invalid");
 type Invalid = typeof INVALID;
 
 export interface Context {
@@ -14,28 +14,30 @@ export interface Context {
 /** Where a field lives in XML. JSON has only one place, so it ignores this. */
 type Place = "element" | "attribute" | "text" | "repeated";
 
-/** Describes a value. Build one with the functions in this module. */
-export interface Schema<out T> {
-  /** What a person would call the value, used in messages. */
-  readonly expects: string;
+interface AnySchema<out T> {
   /** @internal */
   readonly place: Place;
   /** @internal */
   readonly scalar: boolean;
-  /** @internal */
   readonly optional: boolean;
   /** @internal */
   decode(node: Node, path: Path, context: Context): T | Invalid;
 }
 
-export interface OptionalSchema<out T> extends Schema<T | undefined> {
+/** Describes a value. Build one with the functions in this module. */
+export interface Schema<out T> extends AnySchema<T> {
+  readonly optional: false;
+}
+
+/** A field that may be left out. Only `object()` accepts one. */
+export interface OptionalSchema<out T> extends AnySchema<T> {
   readonly optional: true;
 }
 
 /** The TypeScript type of the values a schema produces. */
-export type Infer<S> = S extends Schema<infer T> ? T : never;
+export type Infer<S> = S extends AnySchema<infer T> ? T : never;
 
-export type Shape = Readonly<Record<string, Schema<unknown>>>;
+export type Shape = Readonly<Record<string, AnySchema<unknown>>>;
 
 type OptionalKeys<S extends Shape> = { [K in keyof S]: S[K] extends OptionalSchema<unknown> ? K : never }[keyof S];
 type Flatten<T> = { [K in keyof T]: T[K] } & {};
@@ -57,11 +59,11 @@ type Read<T> = { readonly value: T } | Problem | undefined;
 
 /**
  * Builds a scalar schema. `read` returns the value, a specific problem, or
- * undefined for the ordinary "expected this, found that" message.
+ * undefined for the ordinary "expected this, found that" message. `hints` is
+ * false once enough issues exist that no more will be shown.
  */
-function scalar<T>(expects: string, read: (node: Scalar) => Read<T>): Schema<T> {
+function scalar<T>(expects: string, read: (node: Scalar, hints: boolean) => Read<T>): Schema<T> {
   return {
-    expects,
     place: "element",
     scalar: true,
     optional: false,
@@ -69,7 +71,7 @@ function scalar<T>(expects: string, read: (node: Scalar) => Read<T>): Schema<T> 
       const found = asScalar(node, path, context);
       if (found === INVALID) return INVALID;
       if (!found) return mismatch(expects, node, path, context);
-      const result = read(found);
+      const result = read(found, context.report.issues.length < SHOWN);
       if (!result) return mismatch(expects, found, path, context);
       if ("value" in result) return result.value;
       context.report.add(result.code, result.message, found.span, path);
@@ -84,10 +86,10 @@ function asScalar(node: Node, path: Path, context: Context): Scalar | Invalid | 
   // Reading an element as plain text would drop whatever else it holds.
   const child = node.children[0];
   if (child) {
-    context.report.add("type", `expected only text in <${node.name}>, found the element <${child.name}>`, child.span, path);
+    context.report.add("type", `expected only text in <${shorten(node.name)}>, found the element <${shorten(child.name)}>`, child.span, path);
     return INVALID;
   }
-  if (context.strict) reportAttributes(node, () => false, [], path, context);
+  reportAttributes(node, () => false, [], path, context);
   return node.text;
 }
 
@@ -99,12 +101,12 @@ function mismatch(expects: string, node: Node, path: Path, context: Context): In
 function describe(node: Node): string {
   switch (node.kind) {
     case "string": return `the string ${quote(node.value)}`;
-    case "number": return `the number ${node.raw.length > 40 ? node.raw.slice(0, 39) + "…" : node.raw}`;
+    case "number": return `the number ${shorten(node.raw)}`;
     case "boolean": return String(node.value);
     case "null": return "null";
     case "array": return "an array";
     case "object": return "an object";
-    case "element": return `the element <${node.name}>`;
+    case "element": return `the element <${shorten(node.name)}>`;
     case "elements": return "several elements";
     case "text": return trim(node.value) === "" ? "nothing" : quote(trim(node.value));
   }
@@ -152,14 +154,19 @@ function safeInteger(raw: string): Read<number> {
   return { value: Number(exact) };
 }
 
-/** A finite number. Whole numbers too large to hold exactly are refused. */
+/**
+ * A finite number. A whole number written out in full is refused if it is too
+ * large to hold exactly. Fractions and exponents round as floats always do.
+ */
 export function number(): Schema<number> {
   return scalar("a number", (node) => {
     const raw = digitsOf(node);
     if (raw === undefined) return undefined;
-    if (/^[+-]?[0-9]+$/.test(raw)) return safeInteger(raw);
+    if (!/e/i.test(raw) && exactInteger(raw) !== "fraction") return safeInteger(raw);
     const value = Number(raw);
-    return Number.isFinite(value) ? { value } : { code: "range", message: "this number is too large" };
+    if (!Number.isFinite(value)) return { code: "range", message: "this number is too large" };
+    if (value === 0 && /^[^eE]*[1-9]/.test(raw)) return { code: "range", message: "this number is too close to zero" };
+    return { value };
   });
 }
 
@@ -196,11 +203,12 @@ export function boolean(): Schema<boolean> {
 /** One of a fixed list of strings. */
 export function oneOf<const T extends readonly [string, ...string[]]>(...choices: T): Schema<T[number]> {
   const expects = choices.length === 1 ? quote(choices[0]) : `one of ${choices.map(quote).join(", ")}`;
-  return scalar<T[number]>(expects, (node) => {
+  return scalar<T[number]>(expects, (node, hints) => {
     if (node.kind !== "string" && node.kind !== "text") return undefined;
+    if (choices.includes(node.value)) return { value: node.value };
     const text = node.kind === "text" ? trim(node.value) : node.value;
     if (choices.includes(text)) return { value: text };
-    const near = closest(text, choices);
+    const near = hints ? closest(text, choices) : undefined;
     if (near === undefined) return undefined;
     return { code: "type", message: `expected ${expects}, found ${quote(text)}; did you mean ${quote(near)}?` };
   });
@@ -223,7 +231,6 @@ export function array<T>(entry: Schema<T>, options: ArrayOptions = {}): Schema<T
   if (entry.place !== "element") throw new TypeError("array() entries cannot be attr(), text() or a repeated array(); give an inner array() its own { element } name");
   const { element } = options;
   return {
-    expects: "an array",
     place: element === undefined ? "repeated" : "element",
     scalar: false,
     optional: false,
@@ -231,16 +238,15 @@ export function array<T>(entry: Schema<T>, options: ArrayOptions = {}): Schema<T
       let items: readonly Node[];
       if (node.kind === "array" || node.kind === "elements") items = node.items;
       else if (node.kind === "element" && element !== undefined) {
-        if (context.strict) {
-          reportAttributes(node, () => false, [], path, context);
+        items = node.children.filter((child) => child.name === element);
+        reportAttributes(node, () => false, [], path, context);
+        // Content but no entries means the wrong name, even when ignoring extras.
+        if (context.strict || items.length === 0) {
           reportText(node, path, context);
           for (const child of node.children) {
             if (child.name !== element) unknown("element", child.name, child.span, [element], [...path, child.name], context);
           }
         }
-        items = node.children.filter((child) => child.name === element);
-      } else if (node.kind === "element") {
-        throw new TypeError("an array() at the top of an XML document needs an { element } name");
       } else return mismatch("an array", node, path, context);
 
       const out: T[] = [];
@@ -263,31 +269,32 @@ export function object<const S extends Shape>(shape: S): Schema<InferShape<S>> {
     throw new TypeError("an object() can have only one text() field");
   }
   return {
-    expects: "an object",
     place: "element",
     scalar: false,
     optional: false,
     decode(node, path, context) {
       const out: Record<string, unknown> = {};
       let valid = true;
-      const missing: string[] = [];
+      /** Fields with nothing in the input: what a misspelled name may mean. */
+      const absent: string[] = [];
 
-      const take = (name: string, field: Schema<unknown>, found: Node | undefined): void => {
+      const take = (name: string, field: AnySchema<unknown>, found: Node | undefined): void => {
         if (!found) {
-          if (!field.optional) missing.push(name);
+          absent.push(name);
           return;
         }
+        if (found.kind === "elements" && found.items.length === 0) absent.push(name);
         const value = field.decode(found, [...path, name], context);
         if (value === INVALID) valid = false;
         // Plain assignment to "__proto__" would change the prototype instead.
-        else Object.defineProperty(out, name, { value, enumerable: true, configurable: true, writable: true });
+        else if (value !== undefined || !field.optional) Object.defineProperty(out, name, { value, enumerable: true, configurable: true, writable: true });
       };
 
       if (node.kind === "object") {
         for (const [name, field] of fields) take(name, field, node.members.get(name)?.value);
         if (context.strict) {
           for (const [name, member] of node.members) {
-            if (!Object.hasOwn(shape, name)) unknown("key", name, member.keySpan, missing, [...path, name], context);
+            if (!Object.hasOwn(shape, name)) unknown("key", name, member.keySpan, absent, [...path, name], context);
           }
         }
       } else if (node.kind === "element") {
@@ -298,24 +305,25 @@ export function object<const S extends Shape>(shape: S): Schema<InferShape<S>> {
           else byName.set(child.name, [child]);
         }
         for (const [name, field] of fields) take(name, field, locate(node, name, field, byName.get(name) ?? [], path, context));
+        reportAttributes(node, (name) => placeOf(shape, name) === "attribute", absent, path, context);
+        for (const [name, [first]] of byName) {
+          const place = placeOf(shape, name);
+          if (place === "element" || place === "repeated") continue;
+          if (context.strict || absent.includes(name)) unknown("element", name, first!.span, absent, [...path, name], context);
+        }
         if (context.strict) {
-          reportAttributes(node, (name) => placeOf(shape, name) === "attribute", missing, path, context);
-          for (const [name, [first]] of byName) {
-            const place = placeOf(shape, name);
-            if (place === "element" || place === "repeated") continue;
-            unknown("element", name, first!.span, missing, [...path, name], context);
-          }
           if (!fields.some(([, field]) => field.place === "text")) reportText(node, path, context);
         }
       } else {
         return mismatch(`an object with ${list(names)}`, node, path, context);
       }
 
+      const missing = absent.filter((name) => !shape[name]!.optional && !(node.kind === "element" && shape[name]!.place === "repeated"));
       for (const name of missing) {
         const place = node.kind === "object" ? "key" : shape[name]!.place === "attribute" ? "attribute" : "element";
         const span = node.kind === "object" ? { start: node.span.start, end: node.span.start + 1 } : node.span;
-        const owner = node.kind === "element" ? ` in <${node.name}>` : "";
-        context.report.add("missing", `missing ${place} ${quote(name)}${owner}${misplaced(node, name, shape[name]!)}`, span, [...path, name]);
+        const owner = node.kind === "element" ? ` in <${shorten(node.name)}>` : "";
+        context.report.add("missing", `missing ${place} ${quote(name)}${owner}`, span, [...path, name]);
       }
       return valid && missing.length === 0 ? (out as InferShape<S>) : INVALID;
     },
@@ -327,7 +335,7 @@ function placeOf(shape: Shape, name: string): Place | undefined {
 }
 
 /** Finds the XML that holds a field, refusing repeats of a single one. */
-function locate(node: XmlElement, name: string, field: Schema<unknown>, matches: readonly XmlElement[], path: Path, context: Context): Node | undefined {
+function locate(node: XmlElement, name: string, field: AnySchema<unknown>, matches: readonly XmlElement[], path: Path, context: Context): Node | undefined {
   switch (field.place) {
     case "attribute": return node.attributes.get(name)?.value;
     case "text": return node.text;
@@ -335,40 +343,35 @@ function locate(node: XmlElement, name: string, field: Schema<unknown>, matches:
       if (matches.length === 0 && field.optional) return undefined;
       return { kind: "elements", items: matches, span: node.span };
     case "element": {
-      const [first, second] = matches;
-      if (first && second) {
-        const { line, column } = context.report.source.locate(first.span.start);
-        context.report.add("repeated", `<${name}> can appear only once here, first used at ${line}:${column}; use array() to allow more`, second.span, [...path, name]);
+      const [first, ...copies] = matches;
+      for (const copy of copies) {
+        const { line, column } = context.report.source.locate(first!.span.start);
+        context.report.add("repeated", `<${shorten(name)}> can appear only once here, first used at ${line}:${column}; use array() to allow more`, copy.span, [...path, name]);
       }
       return first;
     }
   }
 }
 
-/** Explains the common mix-up between an attribute and an element. */
-function misplaced(node: Node, name: string, field: Schema<unknown>): string {
-  if (node.kind !== "element") return "";
-  if (field.place === "attribute" && node.children.some((child) => child.name === name)) return "; it is written as an element";
-  if (field.place === "element" && node.attributes.has(name)) return "; it is written as an attribute, which the schema marks with attr()";
-  return "";
-}
-
-function reportAttributes(node: XmlElement, known: (name: string) => boolean, missing: readonly string[], path: Path, context: Context): void {
+function reportAttributes(node: XmlElement, known: (name: string) => boolean, absent: readonly string[], path: Path, context: Context): void {
   for (const [name, attribute] of node.attributes) {
-    // Namespace declarations and xml:lang or xml:space are not data.
-    if (known(name) || name === "xmlns" || name.startsWith("xmlns:") || name.startsWith("xml:")) continue;
-    unknown("attribute", name, attribute.nameSpan, missing, [...path, name], context);
+    // These describe the XML itself rather than carrying data.
+    if (known(name) || name === "xmlns" || name.startsWith("xmlns:") || name === "xml:lang" || name === "xml:space") continue;
+    if (context.strict || absent.includes(name)) unknown("attribute", name, attribute.nameSpan, absent, [...path, name], context);
   }
 }
 
 function reportText(node: XmlElement, path: Path, context: Context): void {
   if (trim(node.text.value) === "") return;
-  context.report.add("unknown", `unexpected text ${quote(trim(node.text.value))} in <${node.name}>`, node.text.span, path);
+  context.report.add("unknown", `unexpected text ${quote(trim(node.text.value))} in <${shorten(node.name)}>`, node.text.span, path);
 }
 
 function unknown(what: string, name: string, span: Span, candidates: readonly string[], path: Path, context: Context): void {
-  const near = closest(name, candidates);
-  const hint = near === undefined || near === name ? "" : `; did you mean ${quote(near)}?`;
+  // Hints take time to work out, so stop once no more issues will be shown.
+  const near = context.report.issues.length < SHOWN ? closest(name, candidates) : undefined;
+  let hint = near === undefined ? "" : `; did you mean ${quote(near)}?`;
+  // The right name in the wrong place: an attribute for an element, or the reverse.
+  if (near === name) hint = what === "attribute" ? "; the schema expects an element, so mark the field with attr() if this is right" : "; the schema expects an attribute";
   context.report.add("unknown", `unknown ${what} ${quote(name)}${hint}`, span, path);
 }
 
@@ -389,19 +392,18 @@ export function nullable<T>(schema: Schema<T>): Schema<T | null> {
   required(schema, "nullable()");
   return {
     ...schema,
-    expects: `${schema.expects} or null`,
     decode: (node, path, context) => (node.kind === "null" ? null : schema.decode(node, path, context)),
   };
 }
 
 /** Reads the field from an XML attribute. In JSON it is an ordinary key. */
-export function attr<S extends Schema<unknown>>(schema: S): S {
+export function attr<S extends AnySchema<unknown>>(schema: S): S {
   if (!schema.scalar) throw new TypeError("attr() needs a simple value, not object() or array()");
   return { ...schema, place: "attribute" };
 }
 
 /** Reads the field from the element's own text. In JSON it is an ordinary key. */
-export function text<S extends Schema<unknown>>(schema: S): S {
+export function text<S extends AnySchema<unknown>>(schema: S): S {
   if (!schema.scalar) throw new TypeError("text() needs a simple value, not object() or array()");
   return { ...schema, place: "text" };
 }
@@ -420,7 +422,7 @@ export function map<T, U>(schema: Schema<T>, convert: (value: T) => U): Schema<U
       try {
         return convert(value);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = error instanceof Error ? error.message : "this value was rejected";
         const span = node.kind === "element" && schema.scalar ? node.text.span : node.span;
         context.report.add("value", message, span, path);
         return INVALID;
@@ -429,7 +431,7 @@ export function map<T, U>(schema: Schema<T>, convert: (value: T) => U): Schema<U
   };
 }
 
-function required(schema: Schema<unknown>, where: string): void {
+function required(schema: AnySchema<unknown>, where: string): void {
   if (schema.optional) throw new TypeError(`optional() must be the outermost call; it cannot go inside ${where}`);
 }
 
@@ -437,13 +439,14 @@ function required(schema: Schema<unknown>, where: string): void {
 
 /** The candidate a typo most likely meant, if one is close enough. */
 function closest(name: string, candidates: readonly string[]): string | undefined {
-  if (name.length > 60) return undefined;
+  if (name.length > 60 || candidates.includes(name)) return candidates.find((candidate) => candidate === name);
   let best: string | undefined;
   let bestDistance = Math.max(1, Math.floor(name.length / 3)) + 1;
   for (const candidate of candidates) {
     if (Math.abs(candidate.length - name.length) >= bestDistance) continue;
     const distance = editDistance(name.toLowerCase(), candidate.toLowerCase());
-    if (distance < bestDistance) [best, bestDistance] = [candidate, distance];
+    // Changing every letter is a different word, not a typo.
+    if (distance < bestDistance && distance < Math.max(name.length, candidate.length)) [best, bestDistance] = [candidate, distance];
   }
   return best;
 }
@@ -464,5 +467,3 @@ function editDistance(a: string, b: string): number {
   }
   return previous[b.length]!;
 }
-
-export { INVALID };

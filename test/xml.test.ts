@@ -73,7 +73,7 @@ test("nothing in the document is dropped without saying so", () => {
   one(xmlIssues(schema, "<r>stray<id>1</id></r>"), /^1:4 unknown: unexpected text "stray"/);
   one(xmlIssues(schema, '<r><id unit="kg">1</id></r>'), /unknown attribute "unit"/);
   one(xmlIssues(schema, "<r><id>1<b>2</b></id></r>"), /expected only text in <id>, found the element <b>/);
-  one(xmlIssues(object({ n: array(s, { element: "i" }) }), "<r><n><i>1</i><j/></n></r>"), /unknown element "j"; did you mean "i"/);
+  one(xmlIssues(object({ n: array(s, { element: "i" }) }), "<r><n><i>1</i><j/></n></r>"), /unknown element "j"$/);
   const loose = { unknown: "ignore" } as const;
   assert.deepEqual(parseXml(schema, '<r new="1">stray<id unit="kg">1</id><x/></r>', loose), { id: "1" });
 });
@@ -90,9 +90,26 @@ test("text() reads an element that also has attributes", () => {
 });
 
 test("mixing up attributes and elements is explained", () => {
-  const issues = xmlIssues(object({ id: s }), '<r id="1"/>');
-  assert.match(issues.join("\n"), /missing element "id" in <r>; it is written as an attribute, which the schema marks with attr\(\)/);
-  assert.match(xmlIssues(object({ id: attr(s) }), "<r><id>1</id></r>").join("\n"), /missing attribute "id" in <r>; it is written as an element/);
+  assert.deepEqual(xmlIssues(object({ id: s }), '<r id="1"/>'), [
+    '1:2 missing: missing element "id" in <r>',
+    '1:4 unknown: unknown attribute "id"; the schema expects an element, so mark the field with attr() if this is right',
+  ]);
+  one(xmlIssues(object({ id: attr(optional(s)) }), "<r><id>1</id></r>"), /unknown element "id"; the schema expects an attribute$/);
+});
+
+test("ignoring extras still reports data that is there under the wrong name or place", () => {
+  const loose = { unknown: "ignore" } as const;
+  const wrapped = object({ items: array(s, { element: "item" }) });
+  one(xmlIssues(wrapped, "<r><items><Item>1</Item></items></r>", loose), /unknown element "Item"; did you mean "item"/);
+  one(xmlIssues(wrapped, "<r><items>1</items></r>", loose), /unexpected text "1"/);
+  one(xmlIssues(object({ id: optional(s) }), '<r id="1"/>', loose), /unknown attribute "id"/);
+  assert.deepEqual(parseXml(wrapped, '<r id="1"><items n="1"><item>1</item><x/></items></r>', loose), { items: ["1"] });
+});
+
+test("very long names and references are handled and shortened", () => {
+  assert.ok(xmlIssues(s, `<${"a".repeat(100_000)}>`)[0]!.length < 200);
+  assert.equal(parseXml(s, `<a>&#${"0".repeat(100)}65;</a>`), "A");
+  one(xmlIssues(s, `<a>&${"b".repeat(100)};</a>`), /unknown entity/);
 });
 
 test("namespace declarations are not data, and prefixes are part of the name", () => {

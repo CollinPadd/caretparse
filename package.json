@@ -23,6 +23,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./staging": {
+      "types": "./dist/staging.d.ts",
+      "default": "./dist/staging.js"
     }
   },
   "files": [
@@ -36,6 +40,7 @@
     "check": "tsc -p tsconfig.json",
     "test": "node --test \"test/*.test.ts\"",
     "example": "node examples/order.ts",
+    "example:staging": "node examples/staging.ts",
     "prepack": "npm run build"
   },
   "devDependencies": {

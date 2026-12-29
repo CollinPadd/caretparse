@@ -60,7 +60,9 @@ export class Report {
   }
 
   add(code: IssueCode, message: string, span: Span, path: Path = []): void {
-    this.issues.push({ code, message, path, ...this.source.locate(span.start), start: span.start, end: span.end });
+    const start = Math.min(span.start, this.source.text.length);
+    const end = Math.min(span.end, this.source.text.length);
+    this.issues.push({ code, message, path, ...this.source.locate(start), start, end });
   }
 
   /** Records a problem the parser cannot continue past. */

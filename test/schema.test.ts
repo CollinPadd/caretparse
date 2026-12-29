@@ -45,6 +45,10 @@ test("whole numbers are judged by value, not by spelling", () => {
   one(jsonIssues(bigint(), "1e999999999999"), /more than 4096 digits/);
   assert.equal(parseJson(integer(), "0e999999999999"), 0);
   one(jsonIssues(number(), "1e400"), /too large/);
+  one(jsonIssues(number(), "1e-400"), /too close to zero/);
+  one(jsonIssues(number(), "9007199254740993.0"), /range/);
+  assert.equal(parseJson(number(), "0.0e-5"), 0);
+  assert.equal(parseJson(number(), "1e23"), 1e23);
 });
 
 test("a JSON string is not a number, and XML words are not numbers", () => {
@@ -82,12 +86,15 @@ test("issues carry a path and offsets", () => {
 test("schemas that cannot work are refused when they are built", () => {
   assert.throws(() => attr(array(string())), TypeError);
   assert.throws(() => text(object({})), TypeError);
+  // @ts-expect-error optional() belongs only on a field
   assert.throws(() => array(optional(string())), TypeError);
   assert.throws(() => array(attr(string())), TypeError);
+  // @ts-expect-error
   assert.throws(() => map(optional(string()), String), TypeError);
   assert.throws(() => array(array(string())), TypeError);
   assert.throws(() => object({ a: text(string()), b: text(string()) }), TypeError);
-  assert.throws(() => parseXml(array(string()), "<a/>"), /element/);
+  assert.throws(() => parseXml(array(string()), "<a"), /element/);
+  assert.throws(() => parseJson(string(), "1", { unknown: "strict" as "error" }), TypeError);
 });
 
 test("the message shows the file, the line and a caret", () => {
@@ -113,4 +120,32 @@ test("the message shows the file, the line and a caret", () => {
   const hostile = run('["\u001b[2J"]'.replace("\u001b", "\u202e"));
   assert.doesNotMatch(hostile, /[\u001b\u202e]/);
   assert.match(run(`[${"true,".repeat(500)}true]`), /…and 481 more$/);
+});
+
+test("hints cover optional fields, and never guess at unrelated short names", () => {
+  one(jsonIssues(object({ note: optional(string()) }), '{"noet":"x"}'), /did you mean "note"\?$/);
+  one(jsonIssues(object({ y: optional(string()) }), '{"x":"1"}'), /unknown key "x"$/);
+  one(xmlIssues(oneOf("A", "B"), "<a/>"), /found nothing$/);
+});
+
+test("hostile input cannot make hints expensive", () => {
+  const name = (n: number) => "a".repeat(50) + String(n).padStart(6, "0");
+  const schema = object(Object.fromEntries(Array.from({ length: 200 }, (_, i) => [name(i), string()])));
+  const input = JSON.stringify(Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [name(i + 500), 1])));
+  const start = performance.now();
+  assert.ok(jsonIssues(schema, input).length > 6000);
+  assert.ok(performance.now() - start < 3000);
+});
+
+test("an optional field is absent, not undefined, when map() yields undefined", () => {
+  const blank = optional(map(string(), (value) => value || undefined));
+  assert.deepEqual(Object.keys(parseJson(object({ v: blank }), '{"v":""}')), []);
+});
+
+test("carets line up under wide characters", () => {
+  for (const [before, width] of [["ｱｲ", 2], ["￥", 2], ["🇨🇦", 2], ["👍🏽", 2], ["❤️", 2], ["e\u0301", 1], ["日", 2]] as const) {
+    const result = safeParseJson(array(integer()), `["${before}"]`);
+    assert.ok(!result.ok);
+    assert.equal(result.error.message.split("^").length - 1, width + 2, before);
+  }
 });
