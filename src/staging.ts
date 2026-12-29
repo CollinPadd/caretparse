@@ -44,7 +44,16 @@ export interface TextOptions {
  */
 export function varchar(length: number, options: TextOptions = {}): ColumnType<string> {
   return textType("varchar", length, options, (text, dialect) =>
-    dialect === "postgres" ? [[...text].length, "characters"] : [new TextEncoder().encode(text).length, "bytes"]);
+    dialect === "postgres" ? [[...text].length, "characters"] : [utf8Size(text), "bytes"]);
+}
+
+function utf8Size(text: string): number {
+  let bytes = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
 }
 
 /** SQL Server Unicode text, whose length counts UTF-16 units. */
