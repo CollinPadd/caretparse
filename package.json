@@ -1,7 +1,7 @@
 {
   "name": "caretparse",
   "version": "0.1.0",
-  "description": "One schema for JSON and XML: a typed value, or errors that point at the exact line and column.",
+  "description": "One schema for JSON and XML with errors at the exact line and column, plus checks for loading SAP IDoc and OData files into staging tables.",
   "keywords": [
     "json",
     "xml",
@@ -9,7 +9,11 @@
     "schema",
     "validation",
     "typescript",
-    "error-messages"
+    "sap",
+    "idoc",
+    "odata",
+    "etl",
+    "staging"
   ],
   "license": "Apache-2.0",
   "author": "Collin",
@@ -44,6 +48,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2"
   }

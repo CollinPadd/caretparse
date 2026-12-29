@@ -2,6 +2,8 @@
 
 One schema for JSON and XML. You get back a typed value, or errors that point at the exact line and column.
 
+It can also check an SAP IDoc or OData file against a [database staging table](#loading-host-system-files-into-a-staging-table) before you load it, and tell you which line of the file each rejected value came from.
+
 ```ts
 import { array, attr, type Infer, integer, number, object, oneOf, parseJson, parseXml, string } from "caretparse";
 
@@ -66,7 +68,8 @@ const orderItem = table("staging.order_item", {
   },
 });
 
-const { rows, rejects, unmapped, report } = stageXml(orderItem, idocText, { file: "orders05.xml" });
+// idocText, batch and client are yours: the file, a load id and a database connection.
+const { rows, rejects, report } = stageXml(orderItem, idocText, { file: "orders05.xml" });
 for (const { text, values } of toInsert(orderItem, rows, { batch_id: batch, source_line: (row) => row.line })) {
   await client.query(text, values);         // use your own driver, inside one transaction
 }
@@ -83,7 +86,7 @@ That one matters: Postgres and SQL Server store `7.125` as `7.13` in that column
 It also:
 
 - reads SAP's conventions: a trailing minus (`3.000-`), empty dates (`00000000`), `X` flags, zero-padded keys and qualified segments (`E1EDP19[QUALF=002]`);
-- lists source fields that no column uses, so a field the host system starts sending doesn't go unnoticed;
+- lists source fields that no column uses, and columns that never matched anything, so a new field or a mistyped path doesn't go unnoticed;
 - compares your description with `INFORMATION_SCHEMA.COLUMNS` using `compareTable()`, so a column that is too narrow shows up before the first file does.
 
 [docs/staging.md](docs/staging.md) has the full rules and limits.
@@ -138,9 +141,9 @@ npm run example:staging  # an SAP-style order into a staging table
 
 - **JSON:** agrees with `JSON.parse` on 30,000 randomly damaged documents, in the test suite. On [JSONTestSuite](https://github.com/nst/JSONTestSuite) it accepts every valid file except the two with duplicate keys, which it refuses on purpose, and accepts none of the invalid ones.
 - **XML:** compared with Python's expat on 8,000 randomly damaged documents. They differed only on malformed version numbers, which expat lets through. In the [W3C test suite](https://www.w3.org/XML/Test/), most files use a DOCTYPE and are refused for that. The not-well-formed files it does accept come down to the limits above (namespaces and encodings), XML 1.1 rules, and names allowed only since XML 1.0's fifth edition.
-- **Staging:** 9,003 rows loaded into Postgres (through [PGlite](https://pglite.dev)) and read back. The SQL Server output has unit tests but has not been run against a server.
+- **Staging:** the test suite loads the example IDoc, and a 9,001-row file, into Postgres (through [PGlite](https://pglite.dev)) and reads them back. The SQL Server output has unit tests but has not been run against a server.
 
-The suite comparisons were run by hand and are not part of this repository.
+The JSONTestSuite, W3C and expat comparisons were run by hand and are not part of this repository.
 
 ## Alternatives
 

@@ -5,7 +5,7 @@
  * exact place in the file.
  */
 import { ParseError, readDocument, type ReadOptions, render } from "./document.ts";
-import { type Issue, type IssueCode, quote } from "./source.ts";
+import { type Issue, type IssueCode, quote, shorten } from "./source.ts";
 import { type Node, Report } from "./tree.ts";
 
 export { ParseError } from "./document.ts";
@@ -127,8 +127,8 @@ function plainDecimal(text: string): { negative: boolean; integer: string; fract
 
 /**
  * A calendar date, returned as `YYYY-MM-DD`. Reads SAP's `YYYYMMDD`, ISO
- * dates, and OData v2 `/Date(ms)/` values that fall on midnight UTC. SAP's
- * empty date, `00000000`, becomes null.
+ * dates, and OData v2 `/Date(ms)/` values. A time of day other than midnight
+ * is an error. SAP's empty date, `00000000`, becomes null.
  */
 export function date(): ColumnType<string> {
   return {
@@ -142,7 +142,7 @@ export function date(): ColumnType<string> {
         if (ms % 86_400_000 !== 0) return { code: "value", message: "this date also has a time of day, which a date column would drop" };
         return calendar(new Date(ms)) ?? wrong;
       }
-      const match = /^([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})$/.exec(raw);
+      const match = /^([0-9]{4})(-?)([0-9]{2})\2([0-9]{2})$/.exec(raw.replace(/(?<=^.{10})T00:00:00(?:\.0+)?Z?$/, ""));
       if (!match) return wrong;
       const iso = `${match[1]}-${match[3]}-${match[4]}`;
       const found = calendar(new Date(`${iso}T00:00:00Z`));
@@ -156,12 +156,13 @@ function calendar(day: Date): { value: string } | undefined {
   return year >= 1 && year <= 9999 ? { value: day.toISOString().slice(0, 10) } : undefined;
 }
 
-/** A time of day, returned as `HH:MM:SS`. Reads SAP's `HHMMSS`; `000000` is midnight. */
+/** A time of day, returned as `HH:MM:SS`. Reads `HHMMSS`, `HH:MM:SS` and OData v2's `PT08H15M00S`. */
 export function time(): ColumnType<string> {
   return {
     sql: "time", family: "time", width: 8, blank: null,
     read(raw) {
-      const match = /^([01][0-9]|2[0-3])(:?)([0-5][0-9])\2([0-5][0-9])$/.exec(raw);
+      const plain = raw.replace(/^PT([0-9]{2})H([0-9]{2})M([0-9]{2})S$/, "$1$2$3");
+      const match = /^([01][0-9]|2[0-3])(:?)([0-5][0-9])\2([0-5][0-9])$/.exec(plain);
       if (!match) return { code: "type", message: `expected a time such as 081500, found ${quote(raw)}` };
       return { value: `${match[1]}:${match[3]}:${match[4]}` };
     },
@@ -202,6 +203,7 @@ function parsePath(path: string): Step[] {
     if (!match) throw new TypeError(`cannot read the path ${quote(path)}`);
     const [, name = "", key, value = ""] = match;
     if (name === ".." && steps.some((step) => step.name !== "..")) throw new TypeError(`".." can only start a path: ${quote(path)}`);
+    if (key !== undefined && name.startsWith(".")) throw new TypeError(`[NAME=value] needs a name before it: ${quote(path)}`);
     steps.push(key === undefined ? { name } : { name, where: { name: key, value } });
   }
   return steps.filter((step) => step.name !== ".");
@@ -213,10 +215,20 @@ interface Place {
   readonly parents: readonly Node[];
 }
 
+/** Elements grouped by child name, so that looking one up does not rescan them all. */
+const grouped = new WeakMap<Node, Map<string, Node[]>>();
+
 /** Children by name. A JSON array stands for its items, as repeats do in XML. */
 function childrenOf(node: Node, name: string): readonly Node[] {
   if (node.kind === "element") {
-    if (!name.startsWith("@")) return node.children.filter((child) => child.name === name);
+    if (!name.startsWith("@")) {
+      let groups = grouped.get(node);
+      if (!groups) {
+        groups = Map.groupBy(node.children, (child) => child.name);
+        grouped.set(node, groups);
+      }
+      return groups.get(name) ?? [];
+    }
     const attribute = node.attributes.get(name.slice(1));
     return attribute ? [attribute.value] : [];
   }
@@ -269,7 +281,7 @@ function trimEnd(text: string): string {
 // ----------------------------------------------------------------- tables
 
 export interface ColumnOptions {
-  /** Refuse the row when the value is absent, blank or null. */
+  /** Refuse the row when the value is absent, blank or null. A `flag()` is never refused. */
   readonly required?: boolean;
   /** A value the host sends to mean "no data", such as `"/"`. */
   readonly noData?: string;
@@ -287,6 +299,7 @@ export interface Column<out T> {
 }
 
 /** Fills a column from the value at `path`, which is relative to the row. */
+export function from(path: string, type: ColumnType<boolean>, options?: ColumnOptions): Column<boolean>;
 export function from<T>(path: string, type: ColumnType<T>, options: ColumnOptions & { readonly required: true }): Column<T>;
 export function from<T>(path: string, type: ColumnType<T>, options?: ColumnOptions): Column<T | null>;
 export function from<T>(path: string, type: ColumnType<T>, options: ColumnOptions = {}): Column<T | null> {
@@ -357,6 +370,8 @@ export interface Staged<V> {
   readonly rejects: readonly Reject[];
   /** Source fields holding data that no column reads. */
   readonly unmapped: readonly Unmapped[];
+  /** Columns whose path found nothing in any row, which often means a typo. */
+  readonly unmatched: readonly string[];
   /** The rejects drawn against the file, ready to print or log. */
   readonly report: string;
 }
@@ -378,20 +393,26 @@ function stage<C extends Columns>(target: Table<C>, format: "json" | "xml", inpu
 
   const used = new Set<Node>();
   const use = (node: Node): void => void used.add(node);
-  const places = spread(root).flatMap((node) => follow({ node, parents: [] }, parsePath(target.rows), use));
-  if (places.length === 0 && !hasEmptyList(root)) {
-    report.add("missing", `no rows found at ${quote(target.rows)}`, format === "xml" ? root.span : { start: root.span.start, end: root.span.start + 1 });
+  const refuse = (message: string): never => {
+    report.add("missing", message, format === "xml" ? root.span : { start: root.span.start, end: root.span.start + 1 });
     throw new ParseError(report.source, report.issues);
-  }
+  };
+  const path = parsePath(target.rows);
+  const places = spread(root).flatMap((node) => follow({ node, parents: [] }, path, use));
+  if (places.length === 0 && !reachesEmptyList(root, path)) refuse(`no rows found at ${quote(target.rows)}`);
 
   const rows: StagedRow<RowOf<Table<C>>>[] = [];
   const rejects: Reject[] = [];
   const columns = Object.entries(target.columns);
+  const matched = new Set<string>();
   places.forEach((place, index) => {
     const values: [string, unknown][] = [];
     let fits = true;
     for (const [name, column] of columns) {
-      const cell = readCell(place, column, target.dialect, use);
+      const found = follow(place, column.steps, use);
+      if (found.length > 0) matched.add(name);
+      for (const { node } of found) use(node);
+      const cell = readCell(place, column, found.map(({ node }) => node), target.dialect);
       if ("problem" in cell) {
         fits = false;
         const single = new Report(report.source);
@@ -407,10 +428,12 @@ function stage<C extends Columns>(target: Table<C>, format: "json" | "xml", inpu
       });
     }
   });
+  if (places.length > 0 && matched.size === 0) refuse(`none of the columns were found in the rows at ${quote(target.rows)}`);
   return {
     rows,
     rejects,
-    unmapped: findUnmapped(root, used, target.ignore ?? [], report),
+    unmapped: findUnmapped(root, used, target, report),
+    unmatched: places.length === 0 ? [] : columns.map(([name]) => name).filter((name) => !matched.has(name)),
     report: render(report.source, rejects.map((reject) => reject.issue)),
   };
 }
@@ -419,24 +442,28 @@ type Cell =
   | { readonly value: unknown }
   | { readonly problem: { readonly code: IssueCode; readonly message: string }; readonly node: Node; readonly text: string | null };
 
-function readCell(row: Place, column: Column<unknown>, dialect: Dialect, use: (node: Node) => void): Cell {
-  const found = follow(row, column.steps, use);
-  for (const { node } of found) use(node);
+function readCell(row: Place, column: Column<unknown>, found: readonly Node[], dialect: Dialect): Cell {
   const [first, second] = found;
+  const { kind } = row.node;
+  if (kind !== "object" && kind !== "element" && column.steps.length > 0) {
+    return { problem: { code: "type", message: "expected this row to be an object" }, node: row.node, text: null };
+  }
   if (!first) {
     // SAP leaves blank fields out of the file, so absent and blank are the same.
     if (!column.required || column.type.blank !== null) return { value: column.type.blank };
     return { problem: { code: "missing", message: `nothing found at ${quote(column.path)}` }, node: row.node, text: null };
   }
   if (second) {
-    return { problem: { code: "repeated", message: `${found.length} values found at ${quote(column.path)}; choose one with [NAME=value]` }, node: second.node, text: null };
+    return { problem: { code: "repeated", message: `${found.length} values found at ${quote(column.path)}; choose one with [NAME=value]` }, node: second, text: null };
   }
   // Point at an element's text rather than its tag.
-  const node = first.node.kind === "element" ? first.node.text : first.node;
-  const raw = textOf(first.node);
-  if (raw === undefined) return { problem: { code: "type", message: "expected a single value here" }, node: first.node, text: null };
+  const node = first.kind === "element" ? first.text : first;
+  const raw = textOf(first);
+  if (raw === undefined) return { problem: { code: "type", message: "expected a single value here" }, node: first, text: null };
 
   let text = trimEnd(raw ?? "");
+  // A line break after the opening tag, and the indent that follows, is layout.
+  if (first.kind === "element") text = text.replace(/^[ \t\r]*\n[ \t\r\n]*/, "");
   // Leading spaces are data in a text column, and only alignment elsewhere.
   if (column.type.family !== "text") text = text.replace(/^[ \t\r\n]+/, "");
   let value: unknown = column.type.blank;
@@ -449,13 +476,18 @@ function readCell(row: Place, column: Column<unknown>, dialect: Dialect, use: (n
   return { value };
 }
 
-/** Whether the document holds an empty JSON list, so that no rows is an answer. */
-function hasEmptyList(node: Node): boolean {
-  if (node.kind === "array") return node.items.length === 0;
-  return node.kind === "object" && [...node.members.values()].some((member) => hasEmptyList(member.value));
+/** Whether a path leads to an empty JSON list, so that no rows is a real answer. */
+function reachesEmptyList(node: Node, steps: readonly Step[]): boolean {
+  if (node.kind === "array") return node.items.length === 0 || node.items.some((item) => reachesEmptyList(item, steps));
+  const [step, ...rest] = steps;
+  const member = step && node.kind === "object" ? node.members.get(step.name) : undefined;
+  return member !== undefined && reachesEmptyList(member.value, rest);
 }
 
-function findUnmapped(root: Node, used: ReadonlySet<Node>, ignore: readonly string[], report: Report): Unmapped[] {
+function findUnmapped(root: Node, used: ReadonlySet<Node>, target: Table, report: Report): Unmapped[] {
+  const ignore = new Set(target.ignore);
+  // Segments a column picks by qualifier are listed by qualifier here too.
+  const qualifiers = new Map(Object.values(target.columns).flatMap(({ steps }) => steps.flatMap(({ name, where }) => (where ? [[name, where.name] as const] : []))));
   const found = new Map<string, { path: string; count: number; line: number }>();
   const visit = (node: Node, path: string): void => {
     if (node.kind === "array") {
@@ -475,7 +507,13 @@ function findUnmapped(root: Node, used: ReadonlySet<Node>, ignore: readonly stri
     }
   };
   const enter = (node: Node, path: string, name: string): void => {
-    if (!ignore.includes(name)) visit(node, path ? `${path}/${name}` : name);
+    if (ignore.has(name)) return;
+    const qualifier = qualifiers.get(name);
+    for (const item of spread(node)) {
+      const [value] = qualifier === undefined ? [] : childrenOf(item, qualifier);
+      const label = value ? `${name}[${qualifier}=${shorten(trimEnd(textOf(value) ?? ""))}]` : name;
+      visit(item, path ? `${path}/${label}` : label);
+    }
   };
   visit(root, "");
   return [...found.values()];
@@ -489,14 +527,14 @@ export interface Statement {
 }
 
 /** Columns the file does not hold, such as a batch id: a value, or a function of the row. */
-export type Extra = Readonly<Record<string, string | number | boolean | null | ((row: StagedRow<unknown>) => unknown)>>;
+export type Extra = Readonly<Record<string, string | number | boolean | Date | null | ((row: StagedRow<unknown>) => unknown)>>;
 
 /**
  * Writes parameterized INSERT statements. Data only ever appears in `values`.
  * Rows are split to stay within each database's limits, so run all of the
  * statements in one transaction.
  */
-export function toInsert(target: Table, rows: readonly StagedRow<object>[], extra: Extra = {}): Statement[] {
+export function toInsert<C extends Columns>(target: Table<C>, rows: readonly StagedRow<RowOf<Table<C>>>[], extra: Extra = {}): Statement[] {
   const own = Object.keys(target.columns);
   const added = Object.entries(extra);
   for (const [name] of added) if (own.includes(name)) throw new TypeError(`${name} is already a column of ${target.name}`);
@@ -510,7 +548,9 @@ export function toInsert(target: Table, rows: readonly StagedRow<object>[], extr
   for (let at = 0; at < rows.length; at += size) {
     const values: unknown[] = [];
     const lines = rows.slice(at, at + size).map((row) => {
-      const cells = row.values as Readonly<Record<string, unknown>>;
+      const cells: Readonly<Record<string, unknown>> = row.values;
+      const lost = own.find((name) => !Object.hasOwn(cells, name));
+      if (lost !== undefined) throw new TypeError(`a row has no ${lost}; was it staged for a different table?`);
       const data = [...own.map((name) => cells[name]), ...added.map(([, value]) => (typeof value === "function" ? value(row) : value))];
       return `(${data.map((value) => `${mark}${values.push(value)}`).join(", ")})`;
     });
@@ -531,11 +571,9 @@ function bracket(name: string, dialect: Dialect): string {
 
 // -------------------------------------------------------------- alignment
 
-const FAMILIES: Readonly<Record<string, ColumnType<unknown>["family"]>> = {
-  "character varying": "text", varchar: "text", nvarchar: "text", character: "text", char: "text", nchar: "text", text: "text", ntext: "text",
-  numeric: "decimal", decimal: "decimal", integer: "integer", int: "integer", bigint: "integer",
-  date: "date", time: "time", "time without time zone": "time", boolean: "flag", bit: "flag",
-};
+const TEXT = new Set(["character varying", "varchar", "nvarchar", "character", "char", "nchar", "text", "ntext"]);
+/** The most digits each integer type is certain to hold. */
+const INTEGER_DIGITS: Readonly<Record<string, number>> = { smallint: 4, integer: 9, int: 9, bigint: 18 };
 
 /**
  * Compares the description with the real table, before any file arrives. Pass
@@ -558,33 +596,47 @@ export function compareTable(target: Table, actual: readonly object[], filledEls
       continue;
     }
     const actualType = String(info["data_type"]).toLowerCase();
-    const mismatch = compareType(type, actualType, info);
+    if (info["is_generated"] === "ALWAYS" || info["identity_generation"] === "ALWAYS") {
+      problems.push(`${name}: the database fills this column itself and refuses a value`);
+      continue;
+    }
+    const mismatch = compareType(type, actualType, info, target.dialect);
     if (mismatch) problems.push(`${name}: ${mismatch}`);
     if (!required && type.blank === null && info["is_nullable"] === "NO") problems.push(`${name}: the table refuses NULL, but this column is not marked required`);
   }
   const filled = new Set([...Object.keys(target.columns), ...filledElsewhere].map(same));
   for (const [name, info] of real) {
     if (filled.has(name)) continue;
-    const automatic = info["column_default"] != null || info["is_identity"] === "YES";
+    const automatic = info["column_default"] != null || info["is_identity"] === "YES" || info["is_generated"] === "ALWAYS" ||
+      (target.dialect === "sqlserver" && info["data_type"] === "timestamp"); // SQL Server's row version
     if (info["is_nullable"] === "NO" && !automatic) problems.push(`${name}: the table requires a value, but nothing fills it`);
   }
   return problems;
 }
 
-function compareType(type: ColumnType<unknown>, actual: string, info: Readonly<Record<string, unknown>>): string | undefined {
-  const family = FAMILIES[actual];
-  if (family === "text") {
+function compareType(type: ColumnType<unknown>, actual: string, info: Readonly<Record<string, unknown>>, dialect: Dialect): string | undefined {
+  if (TEXT.has(actual)) {
     const limit = info["character_maximum_length"];
     // null is unlimited in Postgres, and -1 is varchar(max) in SQL Server.
     if (limit != null && Number(limit) >= 0 && Number(limit) < type.width) return `${type.sql} does not fit the table's ${actual}(${String(limit)})`;
     if (type.sql.startsWith("nvarchar") && !actual.startsWith("n")) return `the table's ${actual} cannot hold every character that ${type.sql} allows`;
     return undefined;
   }
-  if (family !== type.family) return `${type.sql} does not match the table's ${actual}`;
-  if (type.digits && info["numeric_precision"] != null) {
-    const precision = Number(info["numeric_precision"]);
-    const scale = Number(info["numeric_scale"]);
-    if (scale < type.digits.scale || precision - scale < type.digits.precision - type.digits.scale) return `${type.sql} does not fit the table's ${actual}(${precision},${scale})`;
+  const mismatch = `${type.sql} does not match the table's ${actual}`;
+  switch (type.family) {
+    case "text": return mismatch;
+    case "date": return ["date", "datetime2", "timestamp without time zone"].includes(actual) ? undefined : mismatch;
+    case "time": return ["time", "time without time zone"].includes(actual) ? undefined : mismatch;
+    case "flag": return actual === (dialect === "postgres" ? "boolean" : "bit") ? undefined : mismatch;
+    case "integer": case "decimal": break;
   }
-  return undefined;
+  if (type.family === "integer" && (actual === "int" || actual === "integer")) return undefined;
+  const { precision, scale } = type.digits ?? { precision: 10, scale: 0 };
+  const digits = INTEGER_DIGITS[actual];
+  if (digits !== undefined) return scale === 0 && precision <= digits ? undefined : `${type.sql} does not fit the table's ${actual}`;
+  if (actual !== "numeric" && actual !== "decimal") return mismatch;
+  if (info["numeric_precision"] == null) return undefined; // Postgres numeric with no limit
+  const room = { precision: Number(info["numeric_precision"]), scale: Number(info["numeric_scale"]) };
+  const fits = room.scale >= scale && room.precision - room.scale >= precision - scale;
+  return fits ? undefined : `${type.sql} does not fit the table's ${actual}(${room.precision},${room.scale})`;
 }

@@ -43,6 +43,8 @@ test("whole numbers are judged by value, not by spelling", () => {
   one(jsonIssues(integer(), "1.00000000000000000001"), /expected a whole number/);
   one(jsonIssues(integer(), "5e-1"), /expected a whole number/);
   one(jsonIssues(bigint(), "1e999999999999"), /more than 4096 digits/);
+  one(jsonIssues(bigint(), "1e4096"), /more than 4096 digits/);
+  assert.equal(parseJson(bigint(), "1e4095"), 10n ** 4095n);
   assert.equal(parseJson(integer(), "0e999999999999"), 0);
   one(jsonIssues(number(), "1e400"), /too large/);
   one(jsonIssues(number(), "1e-400"), /too close to zero/);

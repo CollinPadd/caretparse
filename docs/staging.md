@@ -27,15 +27,17 @@ If a path finds two values, the row is rejected instead of taking the first. Nam
 | `nvarchar(n, { stripZeros? })` | The same, measured in UTF-16 units. SQL Server only | `string` |
 | `decimal(p, s)` | `12.5`, `-12.5`, `12.5-` | `string`, so no digit passes through a float |
 | `int()` | A 32-bit whole number | `number` |
-| `date()` | `20270115`, `2027-01-15`, or `/Date(ms)/` at midnight UTC | `"2027-01-15"` |
-| `time()` | `081500` or `08:15:00` | `"08:15:00"` |
+| `date()` | `20270115`, `2027-01-15`, `2027-01-15T00:00:00Z`, or `/Date(ms)/`. A time of day other than midnight is an error | `"2027-01-15"` |
+| `time()` | `081500`, `08:15:00` or `PT08H15M00S` | `"08:15:00"` |
 | `flag()` | `X`, blank, `true` or `false` | `boolean` |
 
-- **Absent, blank and null are the same thing**, because SAP leaves blank fields out. They become `NULL`, or `false` for `flag()`. `required: true` rejects them.
+- **Absent, blank and null are the same thing**, because SAP leaves blank fields out. They become `NULL`, which `required: true` rejects. For `flag()` they mean `false`, so a flag is never `NULL` and never rejected as missing.
 - **`00000000` is an empty date.** `000000` is midnight, not an empty time.
 - **`stripZeros`** changes only values made entirely of digits, so `00A123` stays as it is.
 - **`noData: "/"`** treats a marker as blank. It is off by default because `/` can be real data.
 - **Commas in numbers are rejected**, not guessed at: `1.234` and `1,234` mean different things in different countries.
+- **Exponents (`1.5E+2`) and `/Date(ms+offset)/` are rejected** rather than converted.
+- **In XML, a line break after the opening tag** and the indent that follows are dropped as layout. Other leading spaces are kept.
 - **Currency amounts are not shifted.** Some currencies, such as JPY, have no decimals, and systems disagree about how to send them. Check yours.
 - **On SQL Server**, a `varchar` column with an older collation replaces characters it can't store with `?`. Use `nvarchar` if names may contain them.
 
@@ -44,9 +46,10 @@ If a path finds two values, the row is rejected instead of taking the first. Nam
 - `rows`: rows that fit. `values` is typed from the columns, and `file` and `line` are there for lineage columns.
 - `rejects`: every bad value, with `row`, `column`, `value` and an `issue` that holds the line and column. If any value in a row is bad, the whole row stays out of `rows`.
 - `unmapped`: source fields holding data that no column reads. List expected ones, such as `"@SEGMENT"`, under `ignore`.
+- `unmatched`: columns whose path found nothing in any row. Check these for typos.
 - `report`: the rejects drawn against the file. It shows the first 20.
 
-A file with broken syntax or duplicate keys throws `ParseError`, and so does one where `rows` finds nothing, unless the JSON contains an empty list.
+A file with broken syntax or duplicate keys throws `ParseError`, and so does one where `rows` finds nothing or no column matches at all. An empty JSON list at `rows` is fine and gives no rows.
 
 ## Inserting
 

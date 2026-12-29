@@ -34,7 +34,7 @@ for (const problem of compareTable(orderItem, actual, ["batch_id", "source_file"
 
 const file = "orders05.xml";
 const input = readFileSync(new URL(file, import.meta.url), "utf8");
-const { rows, rejects, unmapped, report } = stageXml(orderItem, input, { file });
+const { rows, rejects, unmapped, unmatched, report } = stageXml(orderItem, input, { file });
 
 console.log(`\n${rows.length} rows fit:`);
 for (const { line, values } of rows) {
@@ -42,6 +42,8 @@ for (const { line, values } of rows) {
 }
 console.log(`\n${rejects.length} values rejected:\n\n${report}`);
 console.log(`\nIn the file but not in the table: ${unmapped.map(({ path }) => path).join(", ")}`);
+
+console.log(`In the table but never in the file: ${unmatched.join(", ") || "none"}`);
 
 const [statement] = toInsert(orderItem, rows, {
   batch_id: "demo-1",

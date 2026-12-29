@@ -28,6 +28,8 @@ for (const [name, type, input, expected] of [
   ["ISO date", date(), "2027-01-15", "2027-01-15"],
   ["OData date", date(), "/Date(1799971200000)/", "2027-01-15"],
   ["empty SAP date", date(), "00000000", null],
+  ["OData timestamp at midnight", date(), "2027-01-15T00:00:00Z", "2027-01-15"],
+  ["OData time", time(), "PT08H15M00S", "08:15:00"],
   ["SAP time", time(), "081500", "08:15:00"],
   ["midnight", time(), "000000", "00:00:00"],
   ["flag set", flag(), "X", true],
@@ -56,6 +58,7 @@ for (const [name, type, input, pattern] of [
   ["impossible date", date(), "20260231", /real date/],
   ["mixed date", date(), "2026-0131", /real date/],
   ["OData date with a time", date(), "/Date(1799971200001)/", /time of day/],
+  ["a timestamp with a time", date(), "2027-01-15T08:00:00", /real date/],
   ["year zero", date(), "00000101", /real date/],
   ["bad time", time(), "240000", /expected a time/],
   ["bad flag", flag(), "Y", /expected "X" or blank/],
@@ -99,7 +102,7 @@ test("rows read their own parents and qualified children", () => {
     { values: { num: 1, pos: 20, b: null }, file: "f.xml", line: 4 },
     { values: { num: 2, pos: 10, b: null }, file: "f.xml", line: 5 },
   ]);
-  assert.deepEqual(unmapped, [{ path: "IDOC/ITEM/ID/V", count: 2, line: 3 }]);
+  assert.deepEqual(unmapped, [{ path: "IDOC/ITEM/ID[Q=A]/V", count: 2, line: 3 }]);
 });
 
 test("a value that could come from two places is rejected, not guessed", () => {
@@ -139,6 +142,8 @@ test("a damaged file, or one with no rows, is refused whole", () => {
   assert.throws(() => stageJson(target, '{"d":{"results":[{"a":1},]}}'), ParseError);
   assert.throws(() => stageJson(target, '{"d":{"results":[{"a":1,"a":2}]}}'), /duplicate key/);
   assert.throws(() => stageJson(target, '{"value":[{"a":1}]}'), /no rows found at "d\/results"/);
+  assert.throws(() => stageJson(target, '{"d":{"result":[{"a":1}]},"messages":[]}'), /no rows found/);
+  assert.throws(() => stageJson(target, '{"d":{"results":[{"b":1}]}}'), /none of the columns were found/);
   assert.deepEqual(stageJson(target, '{"d":{"results":[]}}').rows, []);
 });
 
@@ -148,7 +153,7 @@ test("a JSON list can be the whole document", () => {
 });
 
 test("paths and tables that cannot work are refused when they are built", () => {
-  for (const path of ["", "a//b", "/a", "a/", "a/../b", "a[b]", "a[b=c", "a]b"]) assert.throws(() => from(path, int()), TypeError, path);
+  for (const path of ["", "a//b", "/a", "a/", "a/../b", "a[b]", "a[b=c", "a]b", ".[a=b]", "..[a=b]/c"]) assert.throws(() => from(path, int()), TypeError, path);
   const columns = { a: from("../../x", int()) };
   assert.throws(() => table("t", { dialect: "postgres", rows: "r", columns }), /above the top/);
   assert.throws(() => decimal(2, 3), TypeError);
@@ -203,4 +208,43 @@ test("compareTable finds what would fail on load", () => {
     "due: the table refuses NULL, but this column is not marked required",
     "batch: the table requires a value, but nothing fills it",
   ]);
+});
+
+test("rows that are not records are rejected, and columns never found are listed", () => {
+  const target = table("t", { dialect: "postgres", rows: "v", columns: { a: from("a", int()), price: from("PRCIE", int()) } });
+  const { rows, rejects, unmatched, unmapped } = stageJson(target, '{"v":[null,7,{"a":1,"PRICE":2}]}');
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rejects.map(({ row, issue }) => [row, issue.message]).filter((_, i) => i % 2 === 0), [
+    [1, "a: expected this row to be an object"], [2, "a: expected this row to be an object"],
+  ]);
+  assert.deepEqual(unmatched, ["price"]);
+  assert.deepEqual(unmapped.map(({ path }) => path), ["v", "v/PRICE"]);
+});
+
+test("layout around pretty-printed text is not data", () => {
+  const target = table("t", { dialect: "postgres", rows: "R", columns: { v: from("V", varchar(9)) } });
+  assert.equal(stageXml(target, "<X><R><V>\r\n    ABC\n  </V></R></X>").rows[0]!.values.v, "ABC");
+  assert.equal(stageXml(target, "<X><R><V>  ABC</V></R></X>").rows[0]!.values.v, "  ABC");
+});
+
+test("rows staged for one table cannot be inserted into another", () => {
+  const a = table("a", { dialect: "postgres", rows: "r", columns: { x: from("x", int()) } });
+  const b = table("b", { dialect: "postgres", rows: "r", columns: { y: from("x", int()) } });
+  const { rows } = stageJson(a, '{"r":[{"x":1}]}');
+  // @ts-expect-error the row types differ
+  assert.throws(() => toInsert(b, rows), /has no y/);
+});
+
+test("a flag is never null, in the types or at run time", () => {
+  const target = table("t", { dialect: "postgres", rows: "r", columns: { a: from("a", int()), f: from("f", flag()) } });
+  const value: boolean = stageJson(target, '{"r":[{"a":1}]}').rows[0]!.values.f;
+  assert.equal(value, false);
+});
+
+test("columns that look up through the parent stay fast in a large file", () => {
+  const target = table("t", { dialect: "postgres", rows: "I/R", columns: { n: from("../H/N", int()), m: from("../H/M", int()), v: from("V", int()) } });
+  const input = `<X><I><H><N>1</N><M>2</M></H>${"<R><V>1</V></R>".repeat(50_000)}</I></X>`;
+  const start = performance.now();
+  assert.equal(stageXml(target, input).rows.length, 50_000);
+  assert.ok(performance.now() - start < 5000);
 });
