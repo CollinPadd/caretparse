@@ -1,0 +1,8 @@
+{
+  "id": "0042",
+  "currency": "USD",
+  "shipBy": "2027-01-15",
+  "items": [
+    { "sku": "007", "quantity": 3, "price": 9.5 }
+  ]
+}

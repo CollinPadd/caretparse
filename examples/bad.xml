@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<order id="0042" currency="UDS">
+  <shipBy>2027-02-30</shipBy>
+  <items>
+    <item sku="007"><quantity>three</quantity><price>9.50</price></item>
+    <item sku="008"><quantiy>1</quantiy><price>4</price></item>
+  </items>
+</order>

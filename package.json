@@ -1,0 +1,45 @@
+{
+  "name": "caretparse",
+  "version": "0.1.0",
+  "description": "One schema for JSON and XML: a typed value, or errors that point at the exact line and column.",
+  "keywords": [
+    "json",
+    "xml",
+    "parser",
+    "schema",
+    "validation",
+    "typescript",
+    "error-messages"
+  ],
+  "license": "Apache-2.0",
+  "author": "Collin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CollinPadd/caretparse.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test \"test/*.test.ts\"",
+    "example": "node examples/order.ts",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
